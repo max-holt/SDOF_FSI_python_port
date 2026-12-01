@@ -84,18 +84,12 @@ __all__ = [
 INACTIVE_END_CELL_COUNT = 4
 """VBA ``Const extQTY = 4``: cells at each end that receive no mass acceleration."""
 
-LEGACY_B_INACTIVE_START_CELL_COUNT = 3
-"""VBA ``interpFractionB``'s first test ``n < 3`` (line 124): B cells at the start of the
-column that receive no mass acceleration on the legacy profile. VBA quirk D-4 preserved:
-``interpFractionA`` and the far end use ``extQTY`` (4) instead."""
-
 JUNCTION_FORCE_FILTER_WEIGHT = 0.25
 """VBA ``Const dampingA = 0.25``: weight of the previous junction force ``dF`` in its first-order
 low-pass filter (not a damping)."""
 
-FRACTION_PROFILES = ("legacy", "fixed")
-"""Values of the ``fraction_profile`` flag: the original ``interpFractionA/B`` (D-4
-included) or the lead author's corrected functions (approved fix F-4)."""
+FRACTION_PROFILES = ("default",)
+"""Values of the ``fraction_profile`` flag: TODO, add options."""
 
 
 # VBA lines 733-734
@@ -105,11 +99,12 @@ class ColumnGrid(NamedTuple):
     """
 
     column_cell_count: int
-    end_to_elbow_cell_count: int
+    end_to_elbow_cell_count_left: int
+    end_to_elbow_cell_count_right: int
 
 
 def grid_size(
-    span_length: float, portal_frame_height: float, celerity: float, substep_duration: float
+    span_length: float, portal_frame_height_left: float, portal_frame_height_right: float, celerity: float, substep_duration: float
 ) -> ColumnGrid:
     """The size of the MoC grid for a span, a leg height and a substep.
 
@@ -137,20 +132,22 @@ def grid_size(
     -----
     VBA lines 733-734: ``pipeSegQTY`` and ``pivotSegQTY``.
     """
-    end_to_elbow_cell_count = INACTIVE_END_CELL_COUNT + clng(
-        portal_frame_height / (2 * celerity * substep_duration)
-    )
-    # Proposed derivation, for Ben to confirm: a grid segment is 2 * celerity * dt long, and
-    # the count is halved, rounded and doubled so the number of segments is even:
-    # L / (4 c dt) is half the span's segment count.
+    # The span count is halved, rounded and doubled so the number of segments is even.
+    end_to_elbow_cell_count_left = INACTIVE_END_CELL_COUNT + 2 + clng(
+        portal_frame_height_left / (4 * celerity * substep_duration)) * 2
+    end_to_elbow_cell_count_right = INACTIVE_END_CELL_COUNT + 2 + clng(
+        portal_frame_height_right / (4 * celerity * substep_duration)) * 2
+    # A grid segment is celerity * dt long. The cell count is halved because 1/2 are even and 1/2 are odd. 
+    # Hence the even cell span is 2 * celerity * dt long, the odd cell span is 2 * celerity * dt long
     column_cell_count = (
-        2 + clng(span_length / (4 * celerity * substep_duration) + end_to_elbow_cell_count) * 2
+        2 + end_to_elbow_cell_count_left + end_to_elbow_cell_count_right + 
+        clng(span_length / (4 * celerity * substep_duration)) * 2
     )
-    return ColumnGrid(column_cell_count, end_to_elbow_cell_count)
+    return ColumnGrid(column_cell_count, end_to_elbow_cell_count_left, end_to_elbow_cell_count_right)
 
 
 # VBA line 736
-def is_short_pipe(column_cell_count: int, end_to_elbow_cell_count: int) -> bool:
+def is_short_pipe(column_cell_count: int, end_to_elbow_cell_count_left: int, end_to_elbow_cell_count_right: int) -> bool:
     """Whether the span is too short to hold the MoC grid between the two legs, so that
     the junction-coupling solver falls back to the lumped one.
 
@@ -168,7 +165,7 @@ def is_short_pipe(column_cell_count: int, end_to_elbow_cell_count: int) -> bool:
     -----
     VBA line 736 (``pipeSegQTY - 2 * pivotSegQTY <= 2`` in ``GetPeakResponseJC``).
     """
-    return column_cell_count - 2 * end_to_elbow_cell_count <= 2
+    return column_cell_count - end_to_elbow_cell_count_left - end_to_elbow_cell_count_right <= 2
 
 
 # VBA line 731
@@ -198,94 +195,11 @@ def end_pressure_decay_factor(
     -----
     VBA line 731: ``dacayFactor = 2 ^ ((celerity * dt) / physicalLength)``.
     """
-    return 2 ** ((celerity * substep_duration) / span_length)
-
-
-# VBA line 105: Function interpFractionA(n As Long, pivotSegQTY As Long, pipeSegQTY As Long)
-def moving_fraction_a(n: int, end_to_elbow_cell_count: int, column_cell_count: int) -> float:
-    """The share of the structure's acceleration the fluid at A node ``n`` receives
-    (cell-centred), on the legacy profile.
-
-    Parameters
-    ----------
-    n : int
-        A node index, ``0 .. column_cell_count``.
-    end_to_elbow_cell_count, column_cell_count : int
-        From ``grid_size``.
-
-    Returns
-    -------
-    float
-        0 in the ``INACTIVE_END_CELL_COUNT`` end cells, a squared ramp up to the pivot, 1
-        between the pivots; dimensionless.
-
-    Notes
-    -----
-    VBA ``interpFractionA`` (line 105); a literal copy of
-    ``legacy_port.interp_fraction_a`` so this module does not import the frozen legacy
-    module.
-    """
-    if n < INACTIVE_END_CELL_COUNT:
-        return 0.0
-    elif n < end_to_elbow_cell_count:
-        return (
-            (n - 0.5 - INACTIVE_END_CELL_COUNT)
-            / (end_to_elbow_cell_count - INACTIVE_END_CELL_COUNT)
-        ) ** 2
-    elif n > column_cell_count - INACTIVE_END_CELL_COUNT:
-        return 0.0
-    elif n > column_cell_count - end_to_elbow_cell_count:
-        return (
-            (column_cell_count - 0.5 - INACTIVE_END_CELL_COUNT - n)
-            / (end_to_elbow_cell_count - INACTIVE_END_CELL_COUNT)
-        ) ** 2
-    else:
-        return 1.0
-
-
-# VBA line 121: Function interpFractionB(n As Long, pivotSegQTY As Long, pipeSegQTY As Long)
-def moving_fraction_b(n: int, end_to_elbow_cell_count: int, column_cell_count: int) -> float:
-    """The share of the structure's acceleration the fluid at B cell ``n`` receives
-    (node-centred), on the legacy profile.
-
-    Parameters
-    ----------
-    n : int
-        B cell index, ``0 .. column_cell_count - 1``.
-    end_to_elbow_cell_count, column_cell_count : int
-        From ``grid_size``.
-
-    Returns
-    -------
-    float
-        Dimensionless weight, as ``moving_fraction_a`` but node-centred.
-
-    Notes
-    -----
-    VBA ``interpFractionB`` (line 121); a literal copy of ``legacy_port.interp_fraction_b``.
-    VBA quirk D-4 preserved: the first test is ``n < 3`` where ``moving_fraction_a`` uses
-    ``n < extQTY`` (4), so ``n = 3`` takes the ramp branch and ``pivotSegQTY = 4``
-    divides by zero.
-    """
-    if n < LEGACY_B_INACTIVE_START_CELL_COUNT:  # VBA quirk D-4 preserved
-        return 0.0
-    elif n < end_to_elbow_cell_count:
-        return (
-            (n - INACTIVE_END_CELL_COUNT) / (end_to_elbow_cell_count - INACTIVE_END_CELL_COUNT)
-        ) ** 2
-    elif n > column_cell_count - INACTIVE_END_CELL_COUNT:
-        return 0.0
-    elif n > column_cell_count - end_to_elbow_cell_count:
-        return (
-            (column_cell_count - 1 - INACTIVE_END_CELL_COUNT - n)
-            / (end_to_elbow_cell_count - INACTIVE_END_CELL_COUNT)
-        ) ** 2
-    else:
-        return 1.0
+    return 2 ** (-(celerity * substep_duration) / span_length)
 
 
 # interpFraction_fix_2026-10-27.bas: Function interpFractionA(n As Long, pivotSegQTY As Long, pipeSegQTY As Long)
-def moving_fraction_a_fixed(n: int, end_to_elbow_cell_count: int, column_cell_count: int) -> float:
+def moving_fraction_a_default(n: int, end_to_elbow_cell_count_left: int, end_to_elbow_cell_count_right: int, column_cell_count: int) -> float:
     """The share of the structure's acceleration the fluid at A node ``n`` receives, on
     the corrected profile.
 
@@ -313,25 +227,25 @@ def moving_fraction_a_fixed(n: int, end_to_elbow_cell_count: int, column_cell_co
     there.
     """
     if n + 1 < INACTIVE_END_CELL_COUNT + 0.5:
-        return 0.0
-    elif n + 1 < end_to_elbow_cell_count:
-        return (
-            (n + 0.5 - INACTIVE_END_CELL_COUNT)
-            / (end_to_elbow_cell_count - INACTIVE_END_CELL_COUNT)
-        ) ** 2
-    elif n + 1 > column_cell_count + 1 - INACTIVE_END_CELL_COUNT + 0.5:
-        return 0.0
-    elif n + 1 > column_cell_count + 2 - end_to_elbow_cell_count:
-        return (
-            (column_cell_count + 1 - INACTIVE_END_CELL_COUNT - n - 0.5)
-            / (end_to_elbow_cell_count - INACTIVE_END_CELL_COUNT)
-        ) ** 2
-    else:
         return 1.0
+    elif n + 1 < end_to_elbow_cell_count_left:
+        return 1-(
+            (n + 0.5 - INACTIVE_END_CELL_COUNT) /
+            (end_to_elbow_cell_count_left - INACTIVE_END_CELL_COUNT)
+        ) ** 2
+    elif n + 1 > column_cell_count + 1.5 - INACTIVE_END_CELL_COUNT:
+        return -1.0
+    elif n + 1 > column_cell_count + 2 - end_to_elbow_cell_count_right:
+        return (
+            (column_cell_count + 0.5 - INACTIVE_END_CELL_COUNT - n) /
+            (end_to_elbow_cell_count_right - INACTIVE_END_CELL_COUNT)
+        ) ** 2 - 1
+    else:
+        return 0.0
 
 
 # interpFraction_fix_2026-10-27.bas: Function interpFractionB(n As Long, pivotSegQTY As Long, pipeSegQTY As Long)
-def moving_fraction_b_fixed(n: int, end_to_elbow_cell_count: int, column_cell_count: int) -> float:
+def moving_fraction_b_default(n: int, end_to_elbow_cell_count_left: int, end_to_elbow_cell_count_right: int, column_cell_count: int) -> float:
     """The share of the structure's acceleration the fluid at B cell ``n`` receives, on
     the corrected profile.
 
@@ -358,24 +272,25 @@ def moving_fraction_b_fixed(n: int, end_to_elbow_cell_count: int, column_cell_co
     ``n + 1 < extQTY + 0.5`` as in the A profile, so ``n = 3`` is 0 (D-4 fixed).
     """
     if n + 1 < INACTIVE_END_CELL_COUNT + 0.5:
-        return 0.0
-    elif n + 1 < end_to_elbow_cell_count:
-        return (
-            (n + 1 - INACTIVE_END_CELL_COUNT) / (end_to_elbow_cell_count - INACTIVE_END_CELL_COUNT)
-        ) ** 2
-    elif n + 1 > column_cell_count + 1 - INACTIVE_END_CELL_COUNT - 0.5:
-        return 0.0
-    elif n + 1 > column_cell_count + 1.5 - end_to_elbow_cell_count:
-        return (
-            (column_cell_count + 1 - INACTIVE_END_CELL_COUNT - n - 1)
-            / (end_to_elbow_cell_count - INACTIVE_END_CELL_COUNT)
-        ) ** 2
-    else:
         return 1.0
+    elif n + 1 < end_to_elbow_cell_count_left:
+        return 1-(
+            (n + 1 - INACTIVE_END_CELL_COUNT) / 
+            (end_to_elbow_cell_count_left - INACTIVE_END_CELL_COUNT)
+        ) ** 2
+    elif n + 1 > column_cell_count + 0.5 - INACTIVE_END_CELL_COUNT:
+        return -1.0
+    elif n + 1 > column_cell_count + 1.5 - end_to_elbow_cell_count_right:
+        return (
+            (column_cell_count - INACTIVE_END_CELL_COUNT - n) /
+            (end_to_elbow_cell_count_right - INACTIVE_END_CELL_COUNT)
+        ) ** 2 - 1
+    else:
+        return 0.0
 
 
 def moving_fractions(
-    column_cell_count: int, end_to_elbow_cell_count: int, fraction_profile: str = "fixed"
+    column_cell_count: int, end_to_elbow_cell_count_left: int, end_to_elbow_cell_count_right: int, fraction_profile: str = "default"
 ) -> tuple[np.ndarray, np.ndarray]:
     """The two moving-fraction profiles of a grid, tabulated once per run.
 
@@ -412,27 +327,31 @@ def moving_fractions(
         raise ValueError(
             f"fraction_profile must be one of {FRACTION_PROFILES}, got {fraction_profile!r}"
         )
-    if fraction_profile == "fixed":
-        if end_to_elbow_cell_count <= INACTIVE_END_CELL_COUNT:
+    if fraction_profile == "default":
+        if end_to_elbow_cell_count_left <= INACTIVE_END_CELL_COUNT:
             raise ValueError(
-                f"pivotSegQTY = {end_to_elbow_cell_count} <= extQTY = {INACTIVE_END_CELL_COUNT}: "
+                f"Left pivotSegQTY = {end_to_elbow_cell_count_left} <= extQTY = {INACTIVE_END_CELL_COUNT}: "
                 "the fixed fraction "
                 "profile needs pivot > ext (the portal-frame height rounds to no MoC cell)"
             )
-        profile_a, profile_b = moving_fraction_a_fixed, moving_fraction_b_fixed
-    else:
-        profile_a, profile_b = moving_fraction_a, moving_fraction_b
+        if end_to_elbow_cell_count_right <= INACTIVE_END_CELL_COUNT:
+            raise ValueError(
+                f"Right pivotSegQTY = {end_to_elbow_cell_count_right} <= extQTY = {INACTIVE_END_CELL_COUNT}: "
+                "the fixed fraction "
+                "profile needs pivot > ext (the portal-frame height rounds to no MoC cell)"
+            )
+        profile_a, profile_b = moving_fraction_a_default, moving_fraction_b_default
     fractions_a = np.zeros(column_cell_count + 1)
     fractions_b = np.zeros(column_cell_count)
     for n in range(1, column_cell_count):
-        fractions_a[n] = profile_a(n, end_to_elbow_cell_count, column_cell_count)
+        fractions_a[n] = profile_a(n, end_to_elbow_cell_count_left, end_to_elbow_cell_count_right, column_cell_count)
     for n in range(0, column_cell_count):
-        fractions_b[n] = profile_b(n, end_to_elbow_cell_count, column_cell_count)
+        fractions_b[n] = profile_b(n, end_to_elbow_cell_count_left, end_to_elbow_cell_count_right, column_cell_count)
     return fractions_a, fractions_b
 
 
 def display_moving_fractions(
-    column_cell_count: int, end_to_elbow_cell_count: int
+    column_cell_count: int, end_to_elbow_cell_count_left: int, end_to_elbow_cell_count_right: int
 ) -> tuple[np.ndarray, np.ndarray]:
     """The moving fractions the loop picture shows for a grid (``viz.geometry``); display
     only, no solver uses them.
@@ -452,19 +371,9 @@ def display_moving_fractions(
     fractions_a, fractions_b : numpy.ndarray
         As ``moving_fractions``.
     """
-    if end_to_elbow_cell_count > INACTIVE_END_CELL_COUNT:
-        return moving_fractions(column_cell_count, end_to_elbow_cell_count)
-    moving_fraction_a_display = np.zeros(column_cell_count + 1)
-    moving_fraction_b_display = np.zeros(column_cell_count)
-    for n in range(1, column_cell_count):
-        moving_fraction_a_display[n] = moving_fraction_a(
-            n, end_to_elbow_cell_count, column_cell_count
-        )
-    for n in range(INACTIVE_END_CELL_COUNT, column_cell_count):
-        moving_fraction_b_display[n] = moving_fraction_b(
-            n, end_to_elbow_cell_count, column_cell_count
-        )
-    return moving_fraction_a_display, moving_fraction_b_display
+    (moving_fraction_a_display, moving_fraction_b_display
+        ) = moving_fractions(column_cell_count, end_to_elbow_cell_count_left, end_to_elbow_cell_count_right)
+    return np.abs(moving_fraction_a_display)-1, np.abs(moving_fraction_b_display)-1
 
 
 def column_at_rest(column_cell_count: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -491,35 +400,9 @@ def column_at_rest(column_cell_count: int) -> tuple[np.ndarray, np.ndarray, np.n
         np.zeros(column_cell_count + 1),
         np.zeros(column_cell_count),
         np.zeros(column_cell_count),
+        np.zeros(4),
+        np.zeros(4),
     )
-
-
-def mean_velocity_divisor(column_cell_count: int, vav_denominator: str) -> int:
-    """The divisor of the column's mean-velocity sum (a sum of ``2N + 1`` terms).
-
-    Parameters
-    ----------
-    column_cell_count : int
-        ``N``.
-    vav_denominator : {"legacy", "fixed"}
-        ``"legacy"``: ``2 * pipeSegQTY - 1`` (VBA line 802, quirk D-17); ``"fixed"``:
-        ``2 * pipeSegQTY + 1`` (approved fix F-1).
-
-    Returns
-    -------
-    int
-        ``2N - 1`` or ``2N + 1``.
-
-    Raises
-    ------
-    ValueError
-        Any other string.
-    """
-    if vav_denominator == "legacy":
-        return 2 * column_cell_count - 1
-    if vav_denominator == "fixed":
-        return 2 * column_cell_count + 1
-    raise ValueError(f"vav_denominator must be 'legacy' or 'fixed', got {vav_denominator!r}")
 
 
 class FluidColumn(NamedTuple):
@@ -563,15 +446,18 @@ class FluidColumn(NamedTuple):
     velocity_a: np.ndarray
     pressure_b: np.ndarray
     velocity_b: np.ndarray
+    contPressure: np.ndarray
+    contVelocity: np.ndarray
     moving_fraction_a: np.ndarray
     moving_fraction_b: np.ndarray
     column_cell_count: int
-    end_to_elbow_cell_count: int
+    end_to_elbow_cell_count_left: int
+    end_to_elbow_cell_count_right: int
     rho_c: float
     end_pressure_decay_factor: float
-    mean_velocity_divisor: int
     flow_area: float
     is_fluid_coupled: bool
+    use_undamped: bool
 
 
 def empty_column() -> FluidColumn:
@@ -591,6 +477,8 @@ def empty_column() -> FluidColumn:
         no_column,
         no_column,
         no_column,
+        no_column,
+        no_column,
         0,
         0,
         0.0,
@@ -598,8 +486,13 @@ def empty_column() -> FluidColumn:
         1,
         0.0,
         False,
+        False,
     )
 
+LEFT_a=0
+LEFT_b=1
+RIGHT_a=3
+RIGHT_b=4
 
 @numba.njit(cache=True)
 def step(
@@ -652,76 +545,119 @@ def step(
     fractions_a = column.moving_fraction_a
     fractions_b = column.moving_fraction_b
     column_cell_count = column.column_cell_count
-    end_to_elbow_cell_count = column.end_to_elbow_cell_count
+    end_to_elbow_cell_count_left = column.end_to_elbow_cell_count_left
+    end_to_elbow_cell_count_right = column.end_to_elbow_cell_count_right
     rho_c = column.rho_c
     decay_factor = column.end_pressure_decay_factor
-    velocity_divisor = column.mean_velocity_divisor
     flow_area = column.flow_area
-    two_rho_c = 2 * rho_c
+    use_undamped = column.use_undamped
+
+    inv_two_rho_c = 1 / (2 * rho_c)
+    half_rho_c = rho_c / 2
+
+    if use_undamped:
+        contPressure = column.contPressure
+        contVelocity = column.contVelocity
+
     if is_even_substep:
+
         # vAv = arrayA(1, N) + sum over n = 0 .. N-1 of arrayA(1, n) + arrayB(1, n)
         mean_velocity = velocity_a[column_cell_count]
         for n in range(0, column_cell_count):
-            mean_velocity = mean_velocity + velocity_a[n]
-            mean_velocity = mean_velocity + velocity_b[n]
-        mean_velocity = mean_velocity / velocity_divisor
-        # decaying boundary (the live branch; useUndamped is dead and not ported)
-        pressure_a[0] = pressure_b[0] / decay_factor
-        pressure_a[column_cell_count] = pressure_b[column_cell_count - 1] / decay_factor
-        velocity_a[0] = velocity_b[0] - mean_velocity
-        velocity_a[column_cell_count] = velocity_b[column_cell_count - 1] - mean_velocity
+            mean_velocity += velocity_a[n]
+            mean_velocity += velocity_b[n]
+        mean_velocity = mean_velocity / (2 * column_cell_count + 1)
+
+        if use_undamped:
+            # second order
+            # https://docs.aft.com/impulse/InfinitePipeTransientTheory.html
+
+            pressure_a[0] = (
+                3 * (pressure_b[0] - contPressure[LEFT_a]) + contPressure[LEFT_b]) * decay_factor
+
+            pressure_a[column_cell_count] = (
+                3 * (pressure_b[column_cell_count - 1] - contPressure[RIGHT_a]) + contPressure[RIGHT_b]) * decay_factor
+
+            velocity_a[0] = (
+                3 * (velocity_b[0] - contVelocity[LEFT_a]) + contVelocity[LEFT_b] - mean_velocity)
+
+            velocity_a[column_cell_count] = (
+                3 * (velocity_b[column_cell_count - 1] - contVelocity[RIGHT_a]) + contVelocity[RIGHT_b] - mean_velocity)
+
+            contPressure[LEFT_a] = pressure_a[1]
+            contVelocity[LEFT_a] = velocity_a[1] - mean_velocity
+            contPressure[RIGHT_a] = pressure_a[column_cell_count - 2]
+            contVelocity[RIGHT_a] = velocity_a[column_cell_count - 2] - mean_velocity
+
+            contVelocity[LEFT_b] -= mean_velocity
+            contVelocity[RIGHT_b] -= mean_velocity
+
+        else:
+            # first order
+            pressure_a[0] = pressure_b[0] * decay_factor
+            pressure_a[column_cell_count] = pressure_b[column_cell_count - 1] * decay_factor
+            velocity_a[0] = velocity_b[0] - mean_velocity
+            velocity_a[column_cell_count] = velocity_b[column_cell_count - 1] - mean_velocity
+
         # A nodes 1 .. N-1 from B cells n-1 and n
         pressure_b_lower = pressure_b[0]
         velocity_b_lower = velocity_b[0]
         for n in range(1, column_cell_count):
             pressure_b_upper = pressure_b[n]
             velocity_b_upper = velocity_b[n]
-            pressure_a[n] = (pressure_b_lower + pressure_b_upper) / 2 + rho_c * (
-                velocity_b_lower - velocity_b_upper
-            ) / 2
+            pressure_a[n] = (
+                (pressure_b_lower + pressure_b_upper) / 2 + 
+                (velocity_b_lower - velocity_b_upper) * half_rho_c)
             velocity_a[n] = (
-                structure_velocity_step * fractions_a[n]
-                - mean_velocity
-                + (pressure_b_lower - pressure_b_upper) / two_rho_c
-                + (velocity_b_lower + velocity_b_upper) / 2
-            )
+                structure_velocity_step * (1-abs(fractions_a[n])) - mean_velocity
+                + (pressure_b_lower - pressure_b_upper) * inv_two_rho_c
+                + (velocity_b_lower + velocity_b_upper) / 2)
             pressure_b_lower = pressure_b_upper
             velocity_b_lower = velocity_b_upper
+
         # B velocities receive the mass acceleration and lose the mean velocity
         for n in range(0, column_cell_count):
-            velocity_b[n] = structure_velocity_step * fractions_b[n] - mean_velocity + velocity_b[n]
+            velocity_b[n] = structure_velocity_step * (1-abs(fractions_b[n])) + velocity_b[n] - mean_velocity
+        
         junction_force = (
-            JUNCTION_FORCE_FILTER_WEIGHT * junction_force
-            + (1 - JUNCTION_FORCE_FILTER_WEIGHT)
-            * flow_area
-            * (
-                pressure_a[end_to_elbow_cell_count]
-                + pressure_a[end_to_elbow_cell_count - 1]
-                - pressure_a[column_cell_count - end_to_elbow_cell_count]
-                - pressure_a[column_cell_count - end_to_elbow_cell_count + 1]
-            )
-            / 2
+            JUNCTION_FORCE_FILTER_WEIGHT * junction_force +
+            (1 - JUNCTION_FORCE_FILTER_WEIGHT) * flow_area * (
+                pressure_a[end_to_elbow_cell_count_left] +
+                pressure_a[end_to_elbow_cell_count_left - 1] -
+                pressure_a[column_cell_count - end_to_elbow_cell_count_right] -
+                pressure_a[column_cell_count - end_to_elbow_cell_count_right + 1]) / 2
         )
+
     else:
+
+        if use_undamped:
+
+            contPressure[LEFT_b] = pressure_b[1]
+            contVelocity[LEFT_b] = velocity_b[1]
+
+            contPressure[RIGHT_b] = pressure_b[column_cell_count - 2]
+            contVelocity[RIGHT_b] = velocity_b[column_cell_count - 2]
+
         # B cells 0 .. N-1 from A nodes n and n+1
         pressure_a_lower = pressure_a[0]
         velocity_a_lower = velocity_a[0]
         for n in range(0, column_cell_count):
             pressure_a_upper = pressure_a[n + 1]
             velocity_a_upper = velocity_a[n + 1]
-            pressure_b[n] = (pressure_a_lower + pressure_a_upper) / 2 + rho_c * (
-                velocity_a_lower - velocity_a_upper
-            ) / 2
+            pressure_b[n] = (
+                (pressure_a_lower + pressure_a_upper) / 2 + 
+                (velocity_a_lower - velocity_a_upper) * half_rho_c)
             velocity_b[n] = (
-                structure_velocity_step * fractions_b[n]
-                + (pressure_a_lower - pressure_a_upper) / two_rho_c
-                + (velocity_a_lower + velocity_a_upper) / 2
-            )
+                structure_velocity_step * (1-abs(fractions_b[n]))
+                + (pressure_a_lower - pressure_a_upper) * inv_two_rho_c
+                + (velocity_a_lower + velocity_a_upper) / 2)
             pressure_a_lower = pressure_a_upper
             velocity_a_lower = velocity_a_upper
+
         # A velocities receive the mass acceleration
         for n in range(1, column_cell_count):
-            velocity_a[n] = structure_velocity_step * fractions_a[n] + velocity_a[n]
+            velocity_a[n] = structure_velocity_step * (1-abs(fractions_a[n])) + velocity_a[n]
+
         # For Ben to review (pivot: end_to_elbow_cell_count, N: column_cell_count): in the odd MoC
         # substep the junction force reads B-grid pressures at pivot and N - pivot, while the even
         # substep reads the equivalent of pivot - 1 and N - pivot, so the odd-step inlet tap sits
@@ -735,10 +671,12 @@ def step(
         # changed the equivalent static force by at most 0.3 % over 16 cases (spans 6 to 48 m, 3 to
         # 22 Hz), largest on the 6 m span. The expression is the VBA's (lines 846, 971, 1067, 1164)
         # and stays; DEVIATIONS D-24.
-        junction_force = JUNCTION_FORCE_FILTER_WEIGHT * junction_force + (
-            1 - JUNCTION_FORCE_FILTER_WEIGHT
-        ) * flow_area * (
-            pressure_b[end_to_elbow_cell_count]
-            - pressure_b[column_cell_count - end_to_elbow_cell_count]
+
+        junction_force = (
+            JUNCTION_FORCE_FILTER_WEIGHT * junction_force + 
+            (1 - JUNCTION_FORCE_FILTER_WEIGHT) * flow_area * (
+                pressure_b[end_to_elbow_cell_count_left] -
+                pressure_b[column_cell_count - end_to_elbow_cell_count_right])
         )
+
     return junction_force

@@ -40,8 +40,7 @@ class FluidConstants(NamedTuple):
 def fluid_column(
     grid: moc.ColumnGrid,
     fluid: FluidConstants,
-    vav_denominator: str = "fixed",
-    fraction_profile: str = "fixed",
+    use_undamped: bool = True,
 ) -> moc.FluidColumn:
     """The fluid column of a junction-coupling run, at rest.
 
@@ -56,12 +55,8 @@ def fluid_column(
         to the portal-frame pivot.
     fluid : FluidConstants
         The characteristic impedance, flow area and end-pressure decay factor.
-    vav_denominator : {"fixed", "legacy"}, optional
-        Divisor of the mean-velocity sum: ``2N + 1`` (approved fix F-1, default) or the
-        VBA's ``2N - 1`` (D-17).
-    fraction_profile : {"fixed", "legacy"}, optional
-        The moving-fraction profiles (``moc.moving_fractions``): the lead author's
-        corrected functions (approved fix F-4, default) or the VBA originals (D-4).
+    use_undamped : bool, optional
+        The continuation is modeled as second order anaochoic (or first order, i.e. damped).
 
     Returns
     -------
@@ -94,27 +89,30 @@ def fluid_column(
         # does not apply, so the check is made once here, before the first update.
         raise FloatingPointError("rhoC = fluidDensty * celerity is 0: the MoC divides by it")
     column_cell_count = int(grid.column_cell_count)
-    end_to_elbow_cell_count = int(grid.end_to_elbow_cell_count)
-    moving_fraction_a, moving_fraction_b = moc.moving_fractions(
-        column_cell_count, end_to_elbow_cell_count, fraction_profile
+    end_to_elbow_cell_count_left = int(grid.end_to_elbow_cell_count_left)
+    end_to_elbow_cell_count_right = int(grid.end_to_elbow_cell_count_right)
+    (
+        moving_fraction_a, moving_fraction_b) = moc.moving_fractions(
+        column_cell_count, end_to_elbow_cell_count_left, end_to_elbow_cell_count_right, fraction_profile
     )
-    pressure_a, velocity_a, pressure_b, velocity_b = moc.column_at_rest(column_cell_count)
+    pressure_a, velocity_a, pressure_b, velocity_b, contPressure, contVelocity = moc.column_at_rest(column_cell_count)
     characteristic_impedance = float(fluid.characteristic_impedance)
     flow_area = float(fluid.flow_area)
     decay_factor = float(fluid.end_pressure_decay_factor)
-    velocity_divisor = moc.mean_velocity_divisor(column_cell_count, vav_denominator)
     return moc.FluidColumn(
         pressure_a,
         velocity_a,
         pressure_b,
         velocity_b,
+        contPressure,
+        contVelocity,
         moving_fraction_a,
         moving_fraction_b,
         column_cell_count,
-        end_to_elbow_cell_count,
+        end_to_elbow_cell_count_left,
+        end_to_elbow_cell_count_right,
         characteristic_impedance,
         decay_factor,
-        velocity_divisor,
         flow_area,
         True,
     )

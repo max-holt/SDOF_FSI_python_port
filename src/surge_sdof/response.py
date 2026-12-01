@@ -212,10 +212,6 @@ class Integration:
     trace_every: int = 0
 
 
-PARITIES = ("running", "per_phase")
-MEAN_VELOCITY_DIVISORS = ("fixed", "legacy")
-
-
 @dataclass(frozen=True)
 class CouplingModel:
     """The junction-coupling model choices: the approved fixes or the VBA behaviour.
@@ -225,16 +221,8 @@ class CouplingModel:
 
     Attributes
     ----------
-    mean_velocity_divisor : {"fixed", "legacy"}
-        Divisor of the MoC mean-velocity sum: the number of terms ``2N + 1`` (approved fix
-        F-1, default) or the VBA's ``2N - 1`` (D-17).
-    parity : {"running", "per_phase"}
-        MoC half-grid alternation: one running substep counter (approved fix F-2, default)
-        or the VBA per-phase index, which can double-step a half-grid at a phase boundary
-        (D-19).
-    fraction_profile : {"fixed", "legacy"}
-        The moving-fraction profiles: the lead author's corrected functions (approved fix
-        F-4, default) or the VBA ``interpFractionA/B`` (D-4).
+    fraction_profile : {"default"}
+        The moving-fraction profiles.
 
     Raises
     ------
@@ -242,19 +230,10 @@ class CouplingModel:
         Any other value of a field.
     """
 
-    mean_velocity_divisor: str = "fixed"
-    parity: str = "running"
-    fraction_profile: str = "fixed"
+    fraction_profile: str = "default"
 
     def __post_init__(self) -> None:
         """Validate the three fields (``ValueError`` names the field and its values)."""
-        if self.mean_velocity_divisor not in MEAN_VELOCITY_DIVISORS:
-            raise ValueError(
-                f"mean_velocity_divisor must be 'legacy' or 'fixed', "
-                f"got {self.mean_velocity_divisor!r}"
-            )
-        if self.parity not in PARITIES:
-            raise ValueError(f"parity must be 'per_phase' or 'running', got {self.parity!r}")
         if self.fraction_profile not in moc.FRACTION_PROFILES:
             raise ValueError(
                 f"fraction_profile must be one of {moc.FRACTION_PROFILES}, "
@@ -265,8 +244,8 @@ class CouplingModel:
 FIXED_COUPLING = CouplingModel()
 """The approved fixes F-1, F-2 and F-4b: the default of ``peak_response_jc``."""
 
-VBA_COUPLING = CouplingModel("legacy", "per_phase", "legacy")
-"""The VBA behaviour bitwise (D-4, D-17, D-19): the flags of the Excel acceptance runs."""
+VBA_COUPLING = CouplingModel("default")
+"""The VBA behaviour bitwise (D-17, D-19): the flags of the Excel acceptance runs."""
 
 
 @dataclass(frozen=True)
@@ -494,7 +473,7 @@ def peak_response_jc(  # noqa: PLR0913 (7: sample rate beside the history; docs/
         span.celerity, setup.substep_duration, span.span_length
     )
     grid = column_grid(setup, span)
-    if moc.is_short_pipe(grid.column_cell_count, grid.end_to_elbow_cell_count):
+    if moc.is_short_pipe(grid.column_cell_count, grid.end_to_elbow_cell_count_left, grid.end_to_elbow_cell_count_right):
         # insufficient length, use lumped mass (VBA 736-740)
         return peak_response(
             force_history, sample_rate, span=span, restraint=restraint, integration=integration
@@ -503,8 +482,7 @@ def peak_response_jc(  # noqa: PLR0913 (7: sample rate beside the history; docs/
     column = fluid_column(
         grid,
         FluidConstants(characteristic_impedance, fluid.flow_area, end_pressure_decay_factor),
-        coupling.mean_velocity_divisor,
-        coupling.fraction_profile,
+        use_undamped=True,
     )
     unbalance_force_samples = loads.unbalance_force(
         force_history_2d, sample_rate, span.span_length, span.celerity, integration.substep_count
@@ -695,8 +673,13 @@ def column_grid(setup: SolverSetup, span: PipeSpan) -> moc.ColumnGrid:
     -------
     moc.ColumnGrid
     """
+    
     return moc.grid_size(
-        span.span_length, setup.portal_frame_height, span.celerity, setup.substep_duration
+        span_length=span.span_length, 
+        portal_frame_height_left=setup.portal_frame_height, 
+        portal_frame_height_right=setup.portal_frame_height, 
+        celerity=span.celerity, 
+        substep_duration=setup.substep_duration
     )
 
 
