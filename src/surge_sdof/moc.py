@@ -541,11 +541,11 @@ def empty_beam() -> StrucColumn:
 
     Returns
     -------
-    FluidColumn
+    StrucColumn
         ``is_fluid_coupled`` False; the arrays float64 of shape ``(0,)``.
     """
     no_column = np.zeros(0)
-    return FluidColumn(
+    return StrucColumn(
         no_column,
         no_column,
         no_column,
