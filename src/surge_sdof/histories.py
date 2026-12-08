@@ -382,7 +382,7 @@ def _history(
 # ------------------------------------------------------------------ generators
 
 
-def step(
+def step_nom(
     step_pressure: float,
     *,
     sample_rate: float = DEFAULT_SAMPLE_RATE,
@@ -728,7 +728,7 @@ noise_cutoff_frequency, requested_noise_rms, envelope_decay_cycles, envelope_dec
         "tail_s": tail_s,
     }
     if history_type == "step":
-        return step(target_pressure, **shared_arguments)
+        return step_nom(target_pressure, **shared_arguments)
     if history_type == "step_sine":
         if oscillation_frequency is None:
             raise ValueError("step_sine needs oscillation_frequency")
@@ -805,7 +805,7 @@ def from_params(params: dict) -> History:
     }
     history_type = parameter_values["history_type"]
     if history_type == "step":
-        return step(parameter_values["step_pressure"], **shared_arguments)
+        return step_nom(parameter_values["step_pressure"], **shared_arguments)
     if history_type == "step_sine":
         return step_sine(
             parameter_values["step_pressure"],

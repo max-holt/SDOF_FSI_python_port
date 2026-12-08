@@ -521,7 +521,8 @@ def test_peak_response_raises_on_overflow():
 JC_KEYS = LUMPED_KEYS[:7] + ("fluid_densty", "fluid_area") + LUMPED_KEYS[7:]
 JC_SETUP_NAMES = SETUP_NAMES + (
     "dacay_factor",
-    "pivot_seg_qty",
+    "pivot_seg_qty_left",
+    "pivot_seg_qty_right",
     "pipe_seg_qty",
     "rho_c",
     "fluid_area",
@@ -665,8 +666,8 @@ def test_moc_grid_setup_matches_legacy(idx):
     _id, _force, kw = JC_SMALL[idx]
     su = jc_small_trace(idx).setup
     assert su, "expected a MoC run, not the fallback"
-    grid = moc.grid_size(kw["physical_length"], su["portal_frame_height"], kw["celerity"], su["dt"])
-    assert grid == (su["pipe_seg_qty"], su["pivot_seg_qty"])
+    grid = moc.grid_size(kw["physical_length"], su["portal_frame_height"], su["portal_frame_height"], kw["celerity"], su["dt"])
+    assert grid == (su["pipe_seg_qty"], su["pivot_seg_qty_left"], su["pivot_seg_qty_right"])
     assert not moc.is_short_pipe(*grid)
     assert (
         moc.end_pressure_decay_factor(kw["celerity"], su["dt"], kw["physical_length"])
@@ -681,17 +682,17 @@ def test_moc_grid_setup_matches_legacy(idx):
 def test_interp_fractions_match_the_legacy_helpers():
     for pipe_seg_qty in (14, 16, 18, 30, 64, 546, 666):
         for pivot_seg_qty in (5, 6, 7, 27, 50, 87):
-            if moc.is_short_pipe(pipe_seg_qty, pivot_seg_qty):
+            if moc.is_short_pipe(pipe_seg_qty, pivot_seg_qty, pivot_seg_qty):
                 continue
-            frac_a, frac_b = moc.moving_fractions(pipe_seg_qty, pivot_seg_qty, "legacy")
+            frac_a, frac_b = moc.moving_fractions(pipe_seg_qty, pivot_seg_qty, pivot_seg_qty, "legacy")
             assert frac_a.shape == (pipe_seg_qty + 1,) and frac_b.shape == (pipe_seg_qty,)
             assert frac_a[0] == frac_a[pipe_seg_qty] == 0.0  # never read by step
             for n in range(1, pipe_seg_qty):
-                assert frac_a[n] == lp.interp_fraction_a(n, pivot_seg_qty, pipe_seg_qty)
-                assert moc.moving_fraction_a(n, pivot_seg_qty, pipe_seg_qty) == frac_a[n]
+                assert frac_a[n] == lp.interp_fraction_a(n, pivot_seg_qty, pivot_seg_qty, pipe_seg_qty)
+                assert moc.moving_fraction_a(n, pivot_seg_qty, pivot_seg_qty, pipe_seg_qty) == frac_a[n]
             for n in range(0, pipe_seg_qty):
-                assert frac_b[n] == lp.interp_fraction_b(n, pivot_seg_qty, pipe_seg_qty)
-                assert moc.moving_fraction_b(n, pivot_seg_qty, pipe_seg_qty) == frac_b[n]
+                assert frac_b[n] == lp.interp_fraction_b(n, pivot_seg_qty, pivot_seg_qty, pipe_seg_qty)
+                assert moc.moving_fraction_b(n, pivot_seg_qty, pivot_seg_qty, pipe_seg_qty) == frac_b[n]
 
 
 def test_interp_fractions_minimal_pivot_divides_by_zero_at_setup():
@@ -707,8 +708,8 @@ def _replay_moc(trace: LegacyTrace, vav_denominator="legacy"):
     """Chain ``moc.step`` over the legacy's parity sequence and accelerations, starting
     from rest, and return the per-sub-step (p_a, v_a, p_b, v_b, d_f) it produces."""
     su = trace.setup
-    n_seg, pivot = su["pipe_seg_qty"], su["pivot_seg_qty"]
-    frac_a, frac_b = moc.moving_fractions(n_seg, pivot, "legacy")
+    n_seg, pivot_seg_qty_left, pivot_seg_qty_right = su["pipe_seg_qty"], su["pivot_seg_qty_left"], su["pivot_seg_qty_right"]
+    frac_a, frac_b = moc.moving_fractions(n_seg, pivot_seg_qty_left, pivot_seg_qty_right, "legacy")
     p_a, v_a, p_b, v_b = moc.column_at_rest(n_seg)
     vav_div = moc.mean_velocity_divisor(n_seg, vav_denominator)
     dt = float(su["dt"])
@@ -724,7 +725,7 @@ def _replay_moc(trace: LegacyTrace, vav_denominator="legacy"):
             frac_a,
             frac_b,
             n_seg,
-            pivot,
+            pivot_seg_qty_left, pivot_seg_qty_right,
             float(su["rho_c"]),
             float(su["dacay_factor"]),
             vav_div,
@@ -783,7 +784,7 @@ def test_junction_coupling_reproduces_the_legacy_df_sequence(idx):
     trace = jc_small_trace(idx)
     su = trace.setup
     column = coupling.fluid_column(
-        moc.ColumnGrid(su["pipe_seg_qty"], su["pivot_seg_qty"]),
+        moc.ColumnGrid(su["pipe_seg_qty"], su["pivot_seg_qty_left"], su["pivot_seg_qty_right"]),
         coupling.FluidConstants(su["rho_c"], kw["fluid_area"], su["dacay_factor"]),
         vav_denominator="legacy",
         fraction_profile="legacy",
@@ -805,7 +806,7 @@ def test_junction_coupling_without_fluid_area_returns_exact_zero():
     _id, _force, kw = JC_SMALL[0]
     su = jc_small_trace(0).setup
     column = coupling.fluid_column(
-        moc.ColumnGrid(su["pipe_seg_qty"], su["pivot_seg_qty"]),
+        moc.ColumnGrid(su["pipe_seg_qty"], su["pivot_seg_qty_left"], su["pivot_seg_qty_right"]),
         coupling.FluidConstants(su["rho_c"], 0.0, su["dacay_factor"]),
     )
     d_f = 0.0
@@ -980,7 +981,8 @@ class JcSweepCase:
     history_type: int
     x_max_free: float
     pipe_seg_qty: int
-    pivot_seg_qty: int
+    pivot_seg_qty_left: int
+    pivot_seg_qty_right: int
     fallback: bool  # the span is too short for the MoC grid
     k_exit: int  # the VBA k of the last phase-1 sub-step
     parity_continuous: bool  # the literal per-phase index alternates across phase 1 -> 2
@@ -1009,8 +1011,8 @@ def _draw_jc_case(rng):
     h = structure.solve_portal_height(
         physical_length, flexural_rigidity_ei, mass_per_unit_len, nat_freq
     )
-    pipe_seg_qty, pivot_seg_qty = moc.grid_size(physical_length, h, celerity, dt)
-    if pivot_seg_qty == 4:
+    pipe_seg_qty, pivot_seg_qty_left, pivot_seg_qty_right = moc.grid_size(physical_length, h, h, celerity, dt)
+    if pivot_seg_qty_left == 4 or pivot_seg_qty_right == 4:
         return None
     cols = rng.choice([1, 2, 3])
     n = int(min(max(rng.uniform(1.0, 4.0) * sample_freq / nat_freq, 18), 120))
@@ -1033,7 +1035,7 @@ def _draw_jc_case(rng):
         "nat_freq": nat_freq,
         "restrain_freq_ratio": restrain_freq_ratio,
     }
-    return force, kw, rng.choice([1, 2, 3]), pipe_seg_qty, pivot_seg_qty
+    return force, kw, rng.choice([1, 2, 3]), pipe_seg_qty, pivot_seg_qty_left,pivot_seg_qty_right
 
 
 def _make_jc_case(rng, idx) -> JcSweepCase:
@@ -1041,7 +1043,7 @@ def _make_jc_case(rng, idx) -> JcSweepCase:
         drawn = _draw_jc_case(rng)
         if drawn is not None:
             break
-    force, kw, history_type, pipe_seg_qty, pivot_seg_qty = drawn
+    force, kw, history_type, pipe_seg_qty, pivot_seg_qty_left, pivot_seg_qty_right = drawn
     x_max_free = float(lp.get_peak_response_jc(force, **kw, gap=1e9, output_type=0)[1])
     kw["gap"] = rng.uniform(0.1, 0.5) * x_max_free
     samples = list(
@@ -1058,8 +1060,9 @@ def _make_jc_case(rng, idx) -> JcSweepCase:
         history_type=history_type,
         x_max_free=x_max_free,
         pipe_seg_qty=pipe_seg_qty,
-        pivot_seg_qty=pivot_seg_qty,
-        fallback=moc.is_short_pipe(pipe_seg_qty, pivot_seg_qty),
+        pivot_seg_qty_left=pivot_seg_qty_left,
+        pivot_seg_qty_right=pivot_seg_qty_right,
+        fallback=moc.is_short_pipe(pipe_seg_qty, pivot_seg_qty_left, pivot_seg_qty_right),
         k_exit=k_exit,
         # phase 2 restarts at index totInd * s after phase 1 ended at (totInd - 1) * s +
         # k_exit: continuous iff s - 1 - k_exit is even (port_review §2.5)
@@ -1097,7 +1100,8 @@ def test_jc_sweep_covers_the_oracle_blind_spots():
     assert all(0.5 <= c.kw["restrain_freq_ratio"] <= 4.0 for c in cases)
     assert all(c.kw["restrain_freq_ratio"] != 1.0 for c in cases)
     assert all(0.1 * c.x_max_free <= c.kw["gap"] <= 0.5 * c.x_max_free for c in cases)
-    assert all(c.pivot_seg_qty >= 5 for c in cases)
+    assert all(c.pivot_seg_qty_left >= 5 for c in cases)
+    assert all(c.pivot_seg_qty_right >= 5 for c in cases)
     moc_cases = [c for c in cases if not c.fallback]
     assert 1 <= len(cases) - len(moc_cases) <= 15, "expected a few short-pipe fallbacks"
     assert max(c.pipe_seg_qty for c in moc_cases) <= 60  # small grids keep the suite fast

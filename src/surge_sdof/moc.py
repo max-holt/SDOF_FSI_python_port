@@ -226,16 +226,16 @@ def moving_fraction_a_default(n: int, end_to_elbow_cell_count_left: int, end_to_
     ``legacy/vba/interpFraction_fix_2026-10-27.bas``; the tests are on ``n + 1`` as written
     there.
     """
-    if n + 1 < INACTIVE_END_CELL_COUNT + 0.5:
+    if n < INACTIVE_END_CELL_COUNT - 0.5:
         return 1.0
-    elif n + 1 < end_to_elbow_cell_count_left:
+    elif n < end_to_elbow_cell_count_left - 1:
         return 1-(
             (n + 0.5 - INACTIVE_END_CELL_COUNT) /
             (end_to_elbow_cell_count_left - INACTIVE_END_CELL_COUNT)
         ) ** 2
-    elif n + 1 > column_cell_count + 1.5 - INACTIVE_END_CELL_COUNT:
+    elif n > column_cell_count + 0.5 - INACTIVE_END_CELL_COUNT:
         return -1.0
-    elif n + 1 > column_cell_count + 2 - end_to_elbow_cell_count_right:
+    elif n > column_cell_count + 1 - end_to_elbow_cell_count_right:
         return (
             (column_cell_count + 0.5 - INACTIVE_END_CELL_COUNT - n) /
             (end_to_elbow_cell_count_right - INACTIVE_END_CELL_COUNT)
@@ -271,16 +271,16 @@ def moving_fraction_b_default(n: int, end_to_elbow_cell_count_left: int, end_to_
     ``legacy/vba/interpFraction_fix_2026-10-27.bas``. The first test is
     ``n + 1 < extQTY + 0.5`` as in the A profile, so ``n = 3`` is 0 (D-4 fixed).
     """
-    if n + 1 < INACTIVE_END_CELL_COUNT + 0.5:
+    if n < INACTIVE_END_CELL_COUNT - 0.5:
         return 1.0
-    elif n + 1 < end_to_elbow_cell_count_left:
+    elif n < end_to_elbow_cell_count_left - 1:
         return 1-(
             (n + 1 - INACTIVE_END_CELL_COUNT) / 
             (end_to_elbow_cell_count_left - INACTIVE_END_CELL_COUNT)
         ) ** 2
-    elif n + 1 > column_cell_count + 0.5 - INACTIVE_END_CELL_COUNT:
+    elif n > column_cell_count - 0.5 - INACTIVE_END_CELL_COUNT:
         return -1.0
-    elif n + 1 > column_cell_count + 1.5 - end_to_elbow_cell_count_right:
+    elif n > column_cell_count + 0.5 - end_to_elbow_cell_count_right:
         return (
             (column_cell_count - INACTIVE_END_CELL_COUNT - n) /
             (end_to_elbow_cell_count_right - INACTIVE_END_CELL_COUNT)
@@ -459,6 +459,52 @@ class FluidColumn(NamedTuple):
     is_fluid_coupled: bool
     use_undamped: bool
 
+class StrucColumn(NamedTuple):
+    """The MoC fluid column: its state arrays, grid and fluid constants.
+
+    One object for both solvers, so the compiled loop has one type: a junction-coupling
+    run passes the column ``coupling.fluid_column`` builds, the lumped run
+    ``empty_column()``. The arrays are updated in place by ``step``; the junction force
+    evolves and is passed alongside, not held here.
+
+    Attributes
+    ----------
+    pressure_a, velocity_a : numpy.ndarray
+        float64, shape ``(N + 1,)``: pressure (Pa) and velocity (m/s) on the A nodes
+        ``0 .. N``.
+    pressure_b, velocity_b : numpy.ndarray
+        float64, shape ``(N,)``: pressure (Pa) and velocity (m/s) on the B cells
+        ``0 .. N-1``.
+    moving_fraction_a, moving_fraction_b : numpy.ndarray
+        float64, shapes ``(N + 1,)`` and ``(N,)``: from ``moving_fractions``,
+        dimensionless.
+    column_cell_count : int
+        ``N`` (VBA ``pipeSegQTY``).
+    end_to_elbow_cell_count : int
+        Cells from each end to the elbow at the foot of the leg (VBA ``pivotSegQTY``).
+    rho_c : float
+        Characteristic impedance ``fluidDensty * celerity``, Pa·s/m.
+    end_pressure_decay_factor : float
+        From ``end_pressure_decay_factor``, dimensionless.
+    mean_velocity_divisor : int
+        From ``mean_velocity_divisor``; dimensionless.
+    flow_area : float
+        Internal cross-sectional area, m².
+    is_fluid_coupled : bool
+        Fluid coupling on (a junction-coupling run) or off (the empty column of a lumped
+        run); the compiled loop advances the column and adds the junction force only when
+        it is on.
+    """
+
+    force_a: np.ndarray
+    velocity_a: np.ndarray
+    force_b: np.ndarray
+    velocity_b: np.ndarray
+    column_cell_count: int
+    end_to_elbow_cell_count_left: int
+    end_to_elbow_cell_count_right: int
+    rho_c: float
+    pipe_area: float
 
 def empty_column() -> FluidColumn:
     """The column of a run without fluid coupling: six empty arrays and placeholder values
@@ -489,13 +535,35 @@ def empty_column() -> FluidColumn:
         False,
     )
 
+def empty_beam() -> StrucColumn:
+    """The column of a run without fluid coupling: six empty arrays and placeholder values
+    of the same types as a real column's, which the compiled loop never reads.
+
+    Returns
+    -------
+    FluidColumn
+        ``is_fluid_coupled`` False; the arrays float64 of shape ``(0,)``.
+    """
+    no_column = np.zeros(0)
+    return FluidColumn(
+        no_column,
+        no_column,
+        no_column,
+        no_column,
+        0,
+        0,
+        0,
+        1.0,
+        0.0,
+    )
+
 LEFT_a=0
 LEFT_b=1
 RIGHT_a=3
 RIGHT_b=4
 
 @numba.njit(cache=True)
-def step(
+def step_ptMass(
     is_even_substep: bool,
     structure_velocity_step: float,
     column: FluidColumn,
@@ -658,24 +726,184 @@ def step(
         for n in range(1, column_cell_count):
             velocity_a[n] = structure_velocity_step * (1-abs(fractions_a[n])) + velocity_a[n]
 
-        # For Ben to review (pivot: end_to_elbow_cell_count, N: column_cell_count): in the odd MoC
-        # substep the junction force reads B-grid pressures at pivot and N - pivot, while the even
-        # substep reads the equivalent of pivot - 1 and N - pivot, so the odd-step inlet tap sits
-        # one cell inward. Positions, in cells from the inlet end: A node n is at n, B cell n is at
-        # n + 0.5. The even substep averages A nodes pivot - 1 and pivot (at pivot - 0.5, the
-        # position of B cell pivot - 1) and A nodes N - pivot and N - pivot + 1 (at N - pivot + 0.5,
-        # B cell N - pivot): taps at equal distances from the two ends. Example, N = 20, pivot = 6:
-        # even taps at 5.5 and 14.5 (5.5 from each end); odd taps pressure_b[6] at 6.5 and
-        # pressure_b[14] at 14.5, the inlet one cell nearer the centre. The one-index alternative is
-        # pressure_b[pivot - 1] (at 5.5) in place of pressure_b[pivot]. Moving it to pivot - 1
-        # changed the equivalent static force by at most 0.3 % over 16 cases (spans 6 to 48 m, 3 to
-        # 22 Hz), largest on the 6 m span. The expression is the VBA's (lines 846, 971, 1067, 1164)
-        # and stays; DEVIATIONS D-24.
+        junction_force = (
+            JUNCTION_FORCE_FILTER_WEIGHT * junction_force + 
+            (1 - JUNCTION_FORCE_FILTER_WEIGHT) * flow_area * (
+                pressure_b[end_to_elbow_cell_count_left - 1] -
+                pressure_b[column_cell_count - end_to_elbow_cell_count_right])
+        )
+
+    return junction_force
+
+@numba.njit(cache=True)
+def step_struc(
+    is_even_substep: bool,
+    structure_velocity_step: float,
+    column: FluidColumn,
+    beam: StrucColumn,
+    junction_force: float,
+) -> float:
+    """Advance the fluid column by one substep and return the new junction force.
+
+    Parameters
+    ----------
+    is_even_substep : bool
+        Half-grid to update. Even substeps update the A nodes from the B cells
+        (mean-velocity subtraction, decaying end nodes, then the B velocities receive
+        the mass acceleration); odd substeps update the B cells from the A nodes (then
+        the A velocities receive the mass acceleration).
+    structure_velocity_step : float
+        Structure acceleration times the substep, ``a * dt``, m/s.
+    column : FluidColumn
+        The column; its four state arrays are updated in place.
+    junction_force : float
+        Junction force after the previous substep, N.
+
+    Returns
+    -------
+    float
+        The junction force, N: ``JUNCTION_FORCE_FILTER_WEIGHT * junction_force + (1 -
+        JUNCTION_FORCE_FILTER_WEIGHT) * flow_area * (pressure difference across the two
+        pivots)``.
+
+    Notes
+    -----
+    * VBA lines 795-847 (the MoC block of ``GetPeakResponseJC``; the junction force is
+      ``dF``, the filter weight ``dampingA``).
+    * Every expression keeps the VBA's operation order; the previous cell's values are
+      carried in locals, ``2 * rhoC`` is hoisted (the same double).
+    * VBA quirk D-17: the divisor of the mean velocity is the column's ``mean_velocity_divisor``.
+    * The dead ``useUndamped`` branch (VBA lines 803-818) is not ported.
+    * Compiled with ``numba.njit(cache=True)`` (no fastmath);
+      with ``NUMBA_DISABLE_JIT=1`` it is this Python function. Inside the compiled
+      function ``numpy.errstate`` does not apply: ``rho_c = 0`` is rejected when the
+      column is built (``coupling.fluid_column``, D-9) and an overflow propagates
+      nan/inf to the structure state, where the end-of-run check raises (D-23).
+    """
+    pressure_a = column.pressure_a
+    velocity_a = column.velocity_a
+    pressure_b = column.pressure_b
+    velocity_b = column.velocity_b
+    fractions_a = column.moving_fraction_a
+    fractions_b = column.moving_fraction_b
+    column_cell_count = column.column_cell_count
+    end_to_elbow_cell_count_left = column.end_to_elbow_cell_count_left
+    end_to_elbow_cell_count_right = column.end_to_elbow_cell_count_right
+    rho_c = column.rho_c
+    decay_factor = column.end_pressure_decay_factor
+    flow_area = column.flow_area
+    use_undamped = column.use_undamped
+
+    inv_two_rho_c = 1 / (2 * rho_c)
+    half_rho_c = rho_c / 2
+
+    if use_undamped:
+        contPressure = column.contPressure
+        contVelocity = column.contVelocity
+
+    if is_even_substep:
+
+        # vAv = arrayA(1, N) + sum over n = 0 .. N-1 of arrayA(1, n) + arrayB(1, n)
+        mean_velocity = velocity_a[column_cell_count]
+        for n in range(0, column_cell_count):
+            mean_velocity += velocity_a[n]
+            mean_velocity += velocity_b[n]
+        mean_velocity = mean_velocity / (2 * column_cell_count + 1)
+
+        if use_undamped:
+            # second order
+            # https://docs.aft.com/impulse/InfinitePipeTransientTheory.html
+
+            pressure_a[0] = (
+                3 * (pressure_b[0] - contPressure[LEFT_a]) + contPressure[LEFT_b]) * decay_factor
+
+            pressure_a[column_cell_count] = (
+                3 * (pressure_b[column_cell_count - 1] - contPressure[RIGHT_a]) + contPressure[RIGHT_b]) * decay_factor
+
+            velocity_a[0] = (
+                3 * (velocity_b[0] - contVelocity[LEFT_a]) + contVelocity[LEFT_b] - mean_velocity)
+
+            velocity_a[column_cell_count] = (
+                3 * (velocity_b[column_cell_count - 1] - contVelocity[RIGHT_a]) + contVelocity[RIGHT_b] - mean_velocity)
+
+            contPressure[LEFT_a] = pressure_a[1]
+            contVelocity[LEFT_a] = velocity_a[1] - mean_velocity
+            contPressure[RIGHT_a] = pressure_a[column_cell_count - 2]
+            contVelocity[RIGHT_a] = velocity_a[column_cell_count - 2] - mean_velocity
+
+            contVelocity[LEFT_b] -= mean_velocity
+            contVelocity[RIGHT_b] -= mean_velocity
+
+        else:
+            # first order
+            pressure_a[0] = pressure_b[0] * decay_factor
+            pressure_a[column_cell_count] = pressure_b[column_cell_count - 1] * decay_factor
+            velocity_a[0] = velocity_b[0] - mean_velocity
+            velocity_a[column_cell_count] = velocity_b[column_cell_count - 1] - mean_velocity
+
+        # A nodes 1 .. N-1 from B cells n-1 and n
+        pressure_b_lower = pressure_b[0]
+        velocity_b_lower = velocity_b[0]
+        for n in range(1, column_cell_count):
+            pressure_b_upper = pressure_b[n]
+            velocity_b_upper = velocity_b[n]
+            pressure_a[n] = (
+                (pressure_b_lower + pressure_b_upper) / 2 + 
+                (velocity_b_lower - velocity_b_upper) * half_rho_c)
+            velocity_a[n] = (
+                structure_velocity_step * (1-abs(fractions_a[n])) - mean_velocity
+                + (pressure_b_lower - pressure_b_upper) * inv_two_rho_c
+                + (velocity_b_lower + velocity_b_upper) / 2)
+            pressure_b_lower = pressure_b_upper
+            velocity_b_lower = velocity_b_upper
+
+        # B velocities receive the mass acceleration and lose the mean velocity
+        for n in range(0, column_cell_count):
+            velocity_b[n] = structure_velocity_step * (1-abs(fractions_b[n])) + velocity_b[n] - mean_velocity
+        
+        junction_force = (
+            JUNCTION_FORCE_FILTER_WEIGHT * junction_force +
+            (1 - JUNCTION_FORCE_FILTER_WEIGHT) * flow_area * (
+                pressure_a[end_to_elbow_cell_count_left] +
+                pressure_a[end_to_elbow_cell_count_left - 1] -
+                pressure_a[column_cell_count - end_to_elbow_cell_count_right] -
+                pressure_a[column_cell_count - end_to_elbow_cell_count_right + 1]) / 2
+        )
+
+    else:
+
+        if use_undamped:
+
+            contPressure[LEFT_b] = pressure_b[1]
+            contVelocity[LEFT_b] = velocity_b[1]
+
+            contPressure[RIGHT_b] = pressure_b[column_cell_count - 2]
+            contVelocity[RIGHT_b] = velocity_b[column_cell_count - 2]
+
+        # B cells 0 .. N-1 from A nodes n and n+1
+        pressure_a_lower = pressure_a[0]
+        velocity_a_lower = velocity_a[0]
+        for n in range(0, column_cell_count):
+            pressure_a_upper = pressure_a[n + 1]
+            velocity_a_upper = velocity_a[n + 1]
+            pressure_b[n] = (
+                (pressure_a_lower + pressure_a_upper) / 2 + 
+                (velocity_a_lower - velocity_a_upper) * half_rho_c)
+            velocity_b[n] = (
+                structure_velocity_step * (1-abs(fractions_b[n]))
+                + (pressure_a_lower - pressure_a_upper) * inv_two_rho_c
+                + (velocity_a_lower + velocity_a_upper) / 2)
+            pressure_a_lower = pressure_a_upper
+            velocity_a_lower = velocity_a_upper
+
+        # A velocities receive the mass acceleration
+        for n in range(1, column_cell_count):
+            velocity_a[n] = structure_velocity_step * (1-abs(fractions_a[n])) + velocity_a[n]
 
         junction_force = (
             JUNCTION_FORCE_FILTER_WEIGHT * junction_force + 
             (1 - JUNCTION_FORCE_FILTER_WEIGHT) * flow_area * (
-                pressure_b[end_to_elbow_cell_count_left] -
+                pressure_b[end_to_elbow_cell_count_left - 1] -
                 pressure_b[column_cell_count - end_to_elbow_cell_count_right])
         )
 

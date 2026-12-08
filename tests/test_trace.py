@@ -322,14 +322,16 @@ def test_jc_trace_geometry():
     h = structure.solve_portal_height(
         kw["physical_length"], kw["flexural_rigidity_ei"], kw["mass_per_unit_len"], kw["nat_freq"]
     )
-    pipe_seg_qty, pivot_seg_qty = moc.grid_size(kw["physical_length"], h, kw["celerity"], dt)
+    pipe_seg_qty, pivot_seg_qty_left, pivot_seg_qty_right = moc.grid_size(kw["physical_length"], h, h, kw["celerity"], dt)
     assert (
         tr.column.column_cell_count,
-        tr.column.end_to_elbow_cell_count,
+        tr.column.end_to_elbow_cell_count_left,
+        tr.column.end_to_elbow_cell_count_right,
         tr.column.inactive_end_cell_count,
     ) == (
         pipe_seg_qty,
-        pivot_seg_qty,
+        pivot_seg_qty_left,
+        pivot_seg_qty_right,
         moc.INACTIVE_END_CELL_COUNT,
     )
     assert tr.column.grid_point_count == 2 * pipe_seg_qty + 1
@@ -337,7 +339,7 @@ def test_jc_trace_geometry():
     assert np.array_equal(
         tr.column.grid_point_position, np.arange(tr.column.grid_point_count) * (kw["celerity"] * dt)
     )
-    frac_a, frac_b = moc.moving_fractions(pipe_seg_qty, pivot_seg_qty)
+    frac_a, frac_b = moc.moving_fractions(pipe_seg_qty, pivot_seg_qty_left,pivot_seg_qty_right)
     assert np.array_equal(tr.column.grid_point_moving_fraction[0::2], frac_a)
     assert np.array_equal(tr.column.grid_point_moving_fraction[1::2], frac_b)
     assert np.array_equal(tr.column.grid_point_moving_fraction, tracing.interleave(frac_a, frac_b))

@@ -29,10 +29,7 @@ The junction-coupling model choices are one ``CouplingModel``, validated on cons
 ``2N + 1`` terms summed) and ``parity`` ("per_phase": the VBA index
 ``k + (totInd - 1) * stepQTY`` with each phase's own ``k`` range, D-19; "running": one
 running substep counter for the whole run, so the even/odd alternation never
-double-steps a half-grid at a phase boundary). The parity flag reaches the compiled loop
-as ``KernelSettings.is_per_phase_parity``; the loop adds ``_parity_offset`` (0 for the
-running counter, fixed per sample for the VBA index) to its running ``substep_index`` and
-passes whether the sum is even to ``moc.step`` as ``is_even_substep``.
+double-steps a half-grid at a phase boundary). 
 ``fraction_profile`` ("legacy": the VBA ``interpFractionA/B``, D-4; "fixed": the lead
 author's corrected profiles, approved fix F-4) is passed to the coupling, which tabulates
 the profile once (``moc.moving_fractions``).
@@ -387,10 +384,10 @@ def peak_response(
         setup,
     )
     settings = KernelSettings(
-        setup.substep_duration, integration.substep_count, nominal_forced_sample_count, False
+        setup.substep_duration, integration.substep_count, nominal_forced_sample_count, 0
     )
     return _integrate(
-        unbalance_force_samples, sdof_params, settings, moc.empty_column(), trace_request
+        unbalance_force_samples, sdof_params, settings, moc.empty_column(), moc.empty_beam(), trace_request
     )
 
 
@@ -506,9 +503,9 @@ def peak_response_jc(  # noqa: PLR0913 (7: sample rate beside the history; docs/
         setup.substep_duration,
         integration.substep_count,
         nominal_forced_sample_count,
-        coupling.parity == "per_phase",
+        1,
     )
-    return _integrate(unbalance_force_samples, sdof_params, settings, column, trace_request)
+    return _integrate(unbalance_force_samples, sdof_params, settings, column, moc.empty_beam(), trace_request)
 
 
 def _coerced_span(span: PipeSpan) -> PipeSpan:
@@ -696,15 +693,12 @@ class KernelSettings(NamedTuple):
     nominal_forced_sample_count : int
         History samples plus the rounded transit delay (VBA ``outMax``); the response
         histories and the trace keep twice this many samples.
-    is_per_phase_parity : bool
-        The VBA per-phase MoC parity index (``parity="per_phase"``, D-19) in place of the
-        running substep counter; always False for the lumped solver.
     """
 
     substep_duration: float
     substep_count: int
     nominal_forced_sample_count: int
-    is_per_phase_parity: bool
+    model_type_index: int
 
 
 class _ForceSchedule(NamedTuple):
@@ -799,27 +793,6 @@ def _is_frame_due(
         and frame_count < frame_capacity
         and is_in_record_window
     )
-
-
-@numba.njit(cache=True)
-def _parity_offset(
-    is_per_phase_parity: bool,
-    sample_number: int,
-    substep_count: int,
-    substep_index: int,
-    first_substep_number: int,
-) -> int:
-    """What the kernel adds to the running ``substep_index`` to get the MoC parity index,
-    fixed for one sample, at the sample's first substep.
-
-    0 for the running counter (F-2). With the VBA per-phase index (D-19) the parity index
-    is ``k + (totInd - 1) * stepQTY`` with the VBA's ``k`` starting at
-    ``first_substep_number`` in each sample (0 in the transit and forced phases, 1 in free
-    decay); ``sample_number`` is ``totInd``. Integers only.
-    """
-    if not is_per_phase_parity:
-        return 0
-    return (sample_number - 1) * substep_count + first_substep_number - substep_index
 
 
 @numba.njit(cache=True)
@@ -1008,6 +981,7 @@ def _integrate(
     sdof_params: SdofParams,
     settings: KernelSettings,
     column: moc.FluidColumn,
+    beam: moc.StrucColumn,
     trace_request: tracing.TraceRequest | None,
 ) -> PeakResponse:
     """Integrate the SDOF proxy through the transit and forced phases and free decay: the
@@ -1039,11 +1013,7 @@ def _integrate(
 
     Notes
     -----
-    The VBA sample loop (``GetPeakResponse`` / ``GetPeakResponseJC``). The MoC parity index
-    is the running substep counter ``substep_index`` (0 at the first substep), or with
-    ``settings.is_per_phase_parity`` the VBA per-phase index ``k + (totInd - 1) * stepQTY``
-    (phase 3: ``k = 1 .. stepQTY``), written as ``substep_index + parity_offset`` with
-    ``parity_offset`` (``_parity_offset``) fixed per sample (D-19, approved fix F-2). The
+    The VBA sample loop (``GetPeakResponse`` / ``GetPeakResponseJC``). The
     kernel is the compiled loop."""
     schedule, histories, buffers = _kernel_inputs(
         unbalance_force_samples, settings, column, trace_request
@@ -1054,6 +1024,7 @@ def _integrate(
         settings,
         histories,
         column,
+        beam,
         buffers,
     )
 
@@ -1186,6 +1157,7 @@ def _integrate_kernel(  # noqa: PLR0915 (the substep sequence stays visible; doc
     settings: KernelSettings,
     histories: ResponseHistories,
     column: moc.FluidColumn,
+    beam: moc.StrucColumn,
     buffers: tracing.TraceBuffers,
 ) -> _KernelResult:
     """The compiled sample loop of ``_integrate``: for each sample, for each substep,
@@ -1195,7 +1167,7 @@ def _integrate_kernel(  # noqa: PLR0915 (the substep sequence stays visible; doc
     ``schedule.unbalance_force_by_substep[sample_start[s]:sample_start[s + 1]]`` holds
     sample ``s``'s per-substep unbalance values. Each substep: with
     ``column.is_fluid_coupled`` the MoC column is advanced (``moc.step`` on the half-grid
-    selected by the parity of ``substep_index + parity_offset``) and returns the junction
+    selected by the parity of ``substep_index``) and returns the junction
     force, from 0.0; the loop forms the applied force (forced phases ``junction_force +
     unbalance_force`` or ``0.0 + unbalance_force``, free decay ``junction_force`` or
     ``0.0``); ``_structure_substep`` steps the structure, raises the maxima and counts the
@@ -1240,8 +1212,8 @@ def _integrate_kernel(  # noqa: PLR0915 (the substep sequence stays visible; doc
     dt = settings.substep_duration
     substep_count = settings.substep_count
     nominal_forced_sample_count = settings.nominal_forced_sample_count
-    is_per_phase_parity = settings.is_per_phase_parity
-    is_fluid_coupled = column.is_fluid_coupled
+    #is_fluid_coupled = column.is_fluid_coupled
+    model_type_index = settings.model_type_index
     junction_force = 0.0  # N; stays 0.0 without fluid coupling
     state = _RunState(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0)  # at rest, before the first substep
     frame_inputs = _FrameInputs(sdof_params, dt, column)
@@ -1255,9 +1227,6 @@ def _integrate_kernel(  # noqa: PLR0915 (the substep sequence stays visible; doc
     # ------------------------------------------------- transit and forced phases
     for s in range(forced_sample_count):
         sample_number += 1
-        parity_offset = _parity_offset(
-            is_per_phase_parity, sample_number, substep_count, state.substep_index, 0
-        )
         for i in range(sample_start[s], sample_start[s + 1]):
             unbalance_force = float(unbalance_force_by_substep[i])
             substep_index = state.substep_index
@@ -1267,18 +1236,29 @@ def _integrate_kernel(  # noqa: PLR0915 (the substep sequence stays visible; doc
             before = state
             # The column is advanced with the previous substep's acceleration (state.a, before
             # _structure_substep), as the VBA's MoC block uses a * dt before aNew (lines 826-843).
-            if is_fluid_coupled:
+            if model_type_index==0:
+                applied_force = 0.0 + unbalance_force
+            elif model_type_index==1:
                 junction_force = float(
-                    moc.step(
-                        (substep_index + parity_offset) % 2 == 0,
+                    moc.step_ptMass(
+                        substep_index % 2 == 0,
                         state.a * dt,
                         column,
                         junction_force,
                     )
                 )
                 applied_force = junction_force + unbalance_force
-            else:
-                applied_force = 0.0 + unbalance_force
+            elif model_type_index==2:
+                junction_force = float(
+                    moc.step_struc(
+                        substep_index % 2 == 0,
+                        state.a * dt,
+                        column,
+                        beam,
+                        junction_force,
+                    )
+                )
+                applied_force = junction_force + unbalance_force
             state = _structure_substep(state, applied_force, sdof_params, dt)
             if record_frame:
                 frame_count = _record_frame(
@@ -1305,9 +1285,6 @@ def _integrate_kernel(  # noqa: PLR0915 (the substep sequence stays visible; doc
     decay_start_displacement = state.x
     while _free_decay_product(state.x, decay_start_displacement) > FREE_DECAY_THRESHOLD:
         sample_number += 1
-        parity_offset = _parity_offset(
-            is_per_phase_parity, sample_number, substep_count, state.substep_index, 1
-        )
         # Proposed derivation, for Ben to confirm: the recorded history holds
         # nominal_forced_sample_count * 2 samples (VBA outMax * 2), the forced samples and an
         # equal allowance for free decay; later free decay is integrated but not recorded.
@@ -1320,18 +1297,29 @@ def _integrate_kernel(  # noqa: PLR0915 (the substep sequence stays visible; doc
             before = state
             # The column is advanced with the previous substep's acceleration (state.a, before
             # _structure_substep), as the VBA's MoC block uses a * dt before aNew (lines 826-843).
-            if is_fluid_coupled:
+            if model_type_index==0:
+                applied_force = 0.0
+            elif model_type_index==1:
                 junction_force = float(
-                    moc.step(
-                        (substep_index + parity_offset) % 2 == 0,
+                    moc.step_ptMass(
+                        substep_index % 2 == 0,
                         state.a * dt,
                         column,
                         junction_force,
                     )
                 )
                 applied_force = junction_force
-            else:
-                applied_force = 0.0
+            elif model_type_index==2:
+                junction_force = float(
+                    moc.step_struc(
+                        substep_index % 2 == 0,
+                        state.a * dt,
+                        column,
+                        beam,
+                        junction_force,
+                    )
+                )
+                applied_force = junction_force
             state = _structure_substep(state, applied_force, sdof_params, dt)
             if record_frame:
                 frame_count = _record_frame(
